@@ -1,6 +1,13 @@
 "use client";
 
 const API_URL_V1 = process.env.NEXT_PUBLIC_API_URL_V1!;
+// true면 v2의 SSE(/jobs/{id}/events)로 상태를 받고, 아니면 2초마다 조회한다(v1).
+const USE_SSE = process.env.NEXT_PUBLIC_USE_SSE === "true";
+
+const STATUS_TEXT: Record<string, string> = {
+  PENDING: "대기 중...",
+  RUNNING: "복원 중...",
+};
 
 import { useState, useRef, useEffect } from "react";
 
@@ -30,7 +37,9 @@ export default function Home() {
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
 
   const [currentJobId, setCurrentJobId] = useState<number | null>(null);
+  const [jobStatus, setJobStatus] = useState<JobInfo["status"] | null>(null);
   const intervalRef = useRef<NodeJS.Timeout | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
 
   const [elapsedTime, setElapsedTime] = useState<number>(0);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
@@ -143,7 +152,7 @@ export default function Home() {
     setBeforeImg(url);
     loadImageInfo(url);
 
-    if (intervalRef.current) clearInterval(intervalRef.current);
+    stopWatching();
     setCurrentJobId(null);
     setLoading(false);
     setAfterImg(null);
@@ -181,13 +190,45 @@ export default function Home() {
     if (file) handleFileSelect(file);
   };
 
+  function stopWatching() {
+    if (intervalRef.current) clearInterval(intervalRef.current);
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
+  }
+
+  function startPolling(jobId: number) {
+    intervalRef.current = setInterval(() => checkStatus(jobId), 2000);
+  }
+
+  // v2: 상태가 바뀔 때마다 서버가 보내 준다. 끝나면 결과 주소를 받으려고 한 번 조회한다.
+  function startEvents(jobId: number) {
+    const es = new EventSource(`${API_URL_V1}/jobs/${jobId}/events`);
+    eventSourceRef.current = es;
+    es.onmessage = (e) => {
+      const { status } = JSON.parse(e.data) as Pick<JobInfo, "status">;
+      setJobStatus(status);
+      if (!(status in STATUS_TEXT)) {
+        stopWatching();
+        checkStatus(jobId);
+      }
+    };
+    // SSE를 지원하지 않는 서버(v1)라 연결이 닫히면 조회 방식으로 바꾼다. (끊김은 브라우저가 다시 연결한다)
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED && eventSourceRef.current === es) {
+        eventSourceRef.current = null;
+        startPolling(jobId);
+      }
+    };
+  }
+
   async function checkStatus(jobId: number) {
     try {
       const res = await fetch(`${API_URL_V1}/jobs/${jobId}`);
       const data: JobInfo = await res.json();
+      setJobStatus(data.status);
 
       if (data.status === "COMPLETED") {
-        if (intervalRef.current) clearInterval(intervalRef.current);
+        stopWatching();
         if (timerRef.current) clearInterval(timerRef.current);
         setCurrentJobId(null);
 
@@ -215,10 +256,11 @@ export default function Home() {
         }
 
         setLoading(false);
-      } else if (data.status === "FAILED") {
-        if (intervalRef.current) clearInterval(intervalRef.current);
+      } else if (data.status === "FAILED" || data.status === "CANCELLED") {
+        stopWatching();
+        if (timerRef.current) clearInterval(timerRef.current);
         setCurrentJobId(null);
-        alert("복원에 실패했습니다.");
+        alert(data.status === "FAILED" ? "복원에 실패했습니다." : "복원이 취소되었습니다.");
         setLoading(false);
       }
     } catch (e) {
@@ -233,8 +275,9 @@ export default function Home() {
     setAfterImg(null);
     setAfterFaces([]);
     setElapsedTime(0);
+    setJobStatus(null);
 
-    if (intervalRef.current) clearInterval(intervalRef.current);
+    stopWatching();
     if (timerRef.current) clearInterval(timerRef.current);
 
     const start = Date.now();
@@ -257,7 +300,9 @@ export default function Home() {
       const data: JobInfo = await res.json();
 
       setCurrentJobId(data.id);
-      intervalRef.current = setInterval(() => checkStatus(data.id), 2000);
+      setJobStatus(data.status);
+      if (USE_SSE) startEvents(data.id);
+      else startPolling(data.id);
     } catch (error) {
       console.error(error);
       setLoading(false);
@@ -267,6 +312,7 @@ export default function Home() {
   useEffect(() => {
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
+      eventSourceRef.current?.close();
     };
   }, []);
 
@@ -480,7 +526,7 @@ export default function Home() {
             onClick={runRestore}
             className="w-full px-4 py-2 mt-4 rounded-md bg-[var(--accent)] text-white disabled:bg-gray-600"
           >
-            {loading ? "복원 진행 중..." : "복원 실행"}
+            {loading ? (jobStatus && STATUS_TEXT[jobStatus]) || "복원 진행 중..." : "복원 실행"}
           </button>
 
           {afterImg && (
