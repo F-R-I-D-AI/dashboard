@@ -7,15 +7,9 @@ import { useState, useRef, useEffect } from "react";
 type FaceBox = { x: number; y: number; w: number; h: number };
 
 type JobInfo = {
-  job_id: string;
-  status: "queued" | "processing" | "completed" | "failed";
-  result_url?: string;
-  error?: string;
-  face_data?: {
-    width: number;
-    height: number;
-    faces: FaceBox[];
-  };
+  id: number;
+  status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
+  result_uri: string | null;
 };
 
 export default function Home() {
@@ -35,7 +29,7 @@ export default function Home() {
 
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
 
-  const [currentJobId, setCurrentJobId] = useState<string | null>(null);
+  const [currentJobId, setCurrentJobId] = useState<number | null>(null);
   const intervalRef = useRef<NodeJS.Timeout | null>(null);
 
   const [elapsedTime, setElapsedTime] = useState<number>(0);
@@ -79,11 +73,24 @@ export default function Home() {
     });
   }
 
+  // 탐지 모델은 640px로 줄여서 처리하므로, 큰 이미지는 미리 줄여 전송량을 아낀다.
+  async function shrinkImage(file: File): Promise<Blob> {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    return new Promise((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Image resize failed"))), "image/jpeg", 0.9)
+    );
+  }
+
   async function requestFaceDetection(file: File) {
     const formData = new FormData();
-    formData.append("file", file);
+    formData.append("file", await shrinkImage(file), file.name);
 
-    const res = await fetch(`${API_URL_V1}/detect_faces`, {
+    const res = await fetch("/api/detect_faces", {
       method: "POST",
       body: formData,
     });
@@ -174,17 +181,17 @@ export default function Home() {
     if (file) handleFileSelect(file);
   };
 
-  async function checkStatus(jobId: string) {
+  async function checkStatus(jobId: number) {
     try {
       const res = await fetch(`${API_URL_V1}/jobs/${jobId}`);
       const data: JobInfo = await res.json();
 
-      if (data.status === "completed") {
+      if (data.status === "COMPLETED") {
         if (intervalRef.current) clearInterval(intervalRef.current);
         if (timerRef.current) clearInterval(timerRef.current);
         setCurrentJobId(null);
 
-        const restoredUrl = data.result_url || null;
+        const restoredUrl = data.result_uri ? `${API_URL_V1}${data.result_uri}` : null;
         setAfterImg(restoredUrl);
 
         if (restoredUrl) {
@@ -208,10 +215,10 @@ export default function Home() {
         }
 
         setLoading(false);
-      } else if (data.status === "failed") {
+      } else if (data.status === "FAILED") {
         if (intervalRef.current) clearInterval(intervalRef.current);
         setCurrentJobId(null);
-        alert("복원 실패: " + data.error);
+        alert("복원에 실패했습니다.");
         setLoading(false);
       }
     } catch (e) {
@@ -240,18 +247,17 @@ export default function Home() {
       formData.append("image", uploadedFile);
       formData.append("face_enhance", useFaceEnhance ? "true" : "false");
 
-      const res = await fetch(`${API_URL_V1}/enhance`, {
+      const res = await fetch(`${API_URL_V1}/jobs`, {
         method: "POST",
         body: formData,
       });
 
       if (!res.ok) throw new Error("Enhance request failed");
 
-      const data = await res.json();
-      const { job_id } = data;
+      const data: JobInfo = await res.json();
 
-      setCurrentJobId(job_id);
-      intervalRef.current = setInterval(() => checkStatus(job_id), 2000);
+      setCurrentJobId(data.id);
+      intervalRef.current = setInterval(() => checkStatus(data.id), 2000);
     } catch (error) {
       console.error(error);
       setLoading(false);
