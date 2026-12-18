@@ -1,13 +1,8 @@
 "use client";
 
-const API_URL_V1 = process.env.NEXT_PUBLIC_API_URL_V1!;
-// true면 v2의 SSE(/jobs/{id}/events)로 상태를 받고, 아니면 2초마다 조회한다(v1).
-const USE_SSE = process.env.NEXT_PUBLIC_USE_SSE === "true";
-
-const STATUS_TEXT: Record<string, string> = {
-  PENDING: "대기 중...",
-  RUNNING: "복원 중...",
-};
+// 화면에서 고르는 백엔드. 요청은 next.config.ts의 rewrites가 해당 서버로 전달한다.
+// v1: BackgroundTasks, 2초마다 상태 조회 / v2: Redis Queue + Worker, SSE로 상태 수신
+type Version = "v1" | "v2";
 
 import { useState, useRef, useEffect } from "react";
 
@@ -17,11 +12,25 @@ type JobInfo = {
   id: number;
   status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
   result_uri: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+};
+
+const TERMINAL_STATUSES: JobInfo["status"][] = ["COMPLETED", "FAILED", "CANCELLED"];
+
+// 복원 중 버튼의 문구와 색. 상태가 바뀌면 버튼도 바뀐다 (v2 SSE는 즉시, v1은 2초마다).
+const STATUS_BUTTON: Record<JobInfo["status"], { label: string; style: string }> = {
+  PENDING: { label: "대기 중...", style: "bg-gray-600" },
+  RUNNING: { label: "복원 중...", style: "bg-[var(--accent)] animate-pulse" },
+  COMPLETED: { label: "완료 · 결과 불러오는 중...", style: "bg-green-700" },
+  FAILED: { label: "실패", style: "bg-red-800" },
+  CANCELLED: { label: "취소됨", style: "bg-gray-700" },
 };
 
 export default function Home() {
   const [beforeImg, setBeforeImg] = useState<string | null>(null);
   const [afterImg, setAfterImg] = useState<string | null>(null);
+  const afterUrlRef = useRef<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [imgRatio, setImgRatio] = useState<number | null>(null);
   const [prefix, setPrefix] = useState<string | null>(null);
@@ -40,6 +49,8 @@ export default function Home() {
   const [jobStatus, setJobStatus] = useState<JobInfo["status"] | null>(null);
   const intervalRef = useRef<NodeJS.Timeout | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  // 지금 지켜보는 Job. 끝났거나 새 작업을 시작하면 비워서, 늦게 도착한 응답이 다시 처리되지 않게 한다.
+  const activeJobRef = useRef<number | null>(null);
 
   const [elapsedTime, setElapsedTime] = useState<number>(0);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
@@ -49,6 +60,9 @@ export default function Home() {
   const [dragActive, setDragActive] = useState(false);
 
   const [useFaceEnhance, setUseFaceEnhance] = useState(true);
+
+  const [version, setVersion] = useState<Version>("v2");
+  const apiUrl = `/api/${version}`;
 
   const MAX_LONG_EDGE = 2500;
   const MAX_PIXELS = 4500000; // 4.5MP
@@ -153,9 +167,10 @@ export default function Home() {
     loadImageInfo(url);
 
     stopWatching();
+    activeJobRef.current = null;
     setCurrentJobId(null);
     setLoading(false);
-    setAfterImg(null);
+    showAfterImg(null);
     setAfterFaces([]);
     setSliderPos(0.5);
 
@@ -191,23 +206,52 @@ export default function Home() {
   };
 
   function stopWatching() {
-    if (intervalRef.current) clearInterval(intervalRef.current);
+    if (intervalRef.current) clearTimeout(intervalRef.current);
     eventSourceRef.current?.close();
     eventSourceRef.current = null;
   }
 
+  // 응답을 받은 뒤에 다음 조회를 예약한다 (응답이 느려도 요청이 겹치지 않는다).
   function startPolling(jobId: number) {
-    intervalRef.current = setInterval(() => checkStatus(jobId), 2000);
+    intervalRef.current = setTimeout(async () => {
+      await checkStatus(jobId);
+      if (activeJobRef.current === jobId) startPolling(jobId);
+    }, 500);
+  }
+
+  // 결과 이미지는 blob 주소로 보여 준다. 이전 주소는 메모리에서 해제한다.
+  function showAfterImg(url: string | null) {
+    if (afterUrlRef.current) URL.revokeObjectURL(afterUrlRef.current);
+    afterUrlRef.current = url;
+    setAfterImg(url);
+  }
+
+  // 타이머는 RUNNING이 된 순간부터 잰다 (업로드와 대기 시간은 빼고 복원 시간만).
+  function updateStatus(status: JobInfo["status"]) {
+    setJobStatus(status);
+    if (status === "RUNNING" && !timerRef.current) {
+      const start = Date.now();
+      timerRef.current = setInterval(() => setElapsedTime((Date.now() - start) / 1000), 100);
+    }
+  }
+
+  // 끝나면 서버가 기록한 시작·완료 시각으로 최종 시간을 표시한다 (polling의 2초 오차가 없다).
+  function stopTimer(job?: JobInfo) {
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = null;
+    if (job?.started_at && job.completed_at) {
+      setElapsedTime((Date.parse(job.completed_at) - Date.parse(job.started_at)) / 1000);
+    }
   }
 
   // v2: 상태가 바뀔 때마다 서버가 보내 준다. 끝나면 결과 주소를 받으려고 한 번 조회한다.
   function startEvents(jobId: number) {
-    const es = new EventSource(`${API_URL_V1}/jobs/${jobId}/events`);
+    const es = new EventSource(`${apiUrl}/jobs/${jobId}/events`);
     eventSourceRef.current = es;
     es.onmessage = (e) => {
       const { status } = JSON.parse(e.data) as Pick<JobInfo, "status">;
-      setJobStatus(status);
-      if (!(status in STATUS_TEXT)) {
+      updateStatus(status);
+      if (TERMINAL_STATUSES.includes(status)) {
         stopWatching();
         checkStatus(jobId);
       }
@@ -223,21 +267,27 @@ export default function Home() {
 
   async function checkStatus(jobId: number) {
     try {
-      const res = await fetch(`${API_URL_V1}/jobs/${jobId}`);
+      const res = await fetch(`${apiUrl}/jobs/${jobId}`);
       const data: JobInfo = await res.json();
-      setJobStatus(data.status);
+      if (activeJobRef.current !== jobId) return;
+      updateStatus(data.status);
+      if (TERMINAL_STATUSES.includes(data.status)) activeJobRef.current = null;
 
       if (data.status === "COMPLETED") {
         stopWatching();
-        if (timerRef.current) clearInterval(timerRef.current);
+        stopTimer(data);
         setCurrentJobId(null);
 
-        const restoredUrl = data.result_uri ? `${API_URL_V1}${data.result_uri}` : null;
-        setAfterImg(restoredUrl);
-
-        if (restoredUrl) {
+        if (data.result_uri) {
           try {
-            const blob = await fetch(restoredUrl).then((r) => r.blob());
+            // 결과는 한 번만 받는다. S3 서명 주소는 요청마다 달라 브라우저 캐시가 재사용되지 않기 때문에,
+            // 화면 표시·얼굴 탐지·잘라내기·다운로드가 모두 이 blob을 같이 쓴다.
+            const res = await fetch(`${apiUrl}${data.result_uri}`);
+            if (!res.ok) throw new Error(`result download failed: ${res.status}`);
+            const blob = await res.blob();
+            const restoredUrl = URL.createObjectURL(blob);
+            showAfterImg(restoredUrl);
+
             const afterFileName = `${prefix}${useFaceEnhance ? "_out_face-enhanced.png" : "_out.png"}`;
             const restoredFile = new File([blob], afterFileName, { type: "image/png" });
             const detection = await requestFaceDetection(restoredFile);
@@ -258,7 +308,7 @@ export default function Home() {
         setLoading(false);
       } else if (data.status === "FAILED" || data.status === "CANCELLED") {
         stopWatching();
-        if (timerRef.current) clearInterval(timerRef.current);
+        stopTimer(data);
         setCurrentJobId(null);
         alert(data.status === "FAILED" ? "복원에 실패했습니다." : "복원이 취소되었습니다.");
         setLoading(false);
@@ -272,25 +322,21 @@ export default function Home() {
     if (!uploadedFile) return;
 
     setLoading(true);
-    setAfterImg(null);
+    showAfterImg(null);
     setAfterFaces([]);
     setElapsedTime(0);
     setJobStatus(null);
 
     stopWatching();
-    if (timerRef.current) clearInterval(timerRef.current);
-
-    const start = Date.now();
-    timerRef.current = setInterval(() => {
-      setElapsedTime((Date.now() - start) / 1000);
-    }, 100);
+    stopTimer();
+    activeJobRef.current = null;
 
     try {
       const formData = new FormData();
       formData.append("image", uploadedFile);
       formData.append("face_enhance", useFaceEnhance ? "true" : "false");
 
-      const res = await fetch(`${API_URL_V1}/jobs`, {
+      const res = await fetch(`${apiUrl}/jobs`, {
         method: "POST",
         body: formData,
       });
@@ -299,9 +345,10 @@ export default function Home() {
 
       const data: JobInfo = await res.json();
 
+      activeJobRef.current = data.id;
       setCurrentJobId(data.id);
-      setJobStatus(data.status);
-      if (USE_SSE) startEvents(data.id);
+      updateStatus(data.status);
+      if (version === "v2") startEvents(data.id);
       else startPolling(data.id);
     } catch (error) {
       console.error(error);
@@ -311,10 +358,13 @@ export default function Home() {
 
   useEffect(() => {
     return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
+      activeJobRef.current = null;
+      if (intervalRef.current) clearTimeout(intervalRef.current);
       eventSourceRef.current?.close();
     };
   }, []);
+
+  const statusButton = loading && jobStatus ? STATUS_BUTTON[jobStatus] : null;
 
   const updatePos = (clientX: number) => {
     const rect = sliderRef.current?.getBoundingClientRect();
@@ -509,6 +559,24 @@ export default function Home() {
 
           <div className="text-sm text-gray-300 text-center my-2">또는 이미지를 여기에 드래그하세요</div>
 
+          <div className="mt-4 flex items-center gap-2 text-sm text-gray-200">
+            <span>백엔드</span>
+            {(["v1", "v2"] as const).map((v) => (
+              <button
+                key={v}
+                disabled={loading}
+                onClick={() => setVersion(v)}
+                className={`flex-1 px-3 py-1 rounded-md border disabled:opacity-50 ${
+                  version === v
+                    ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)]"
+                    : "border-[var(--border)]"
+                }`}
+              >
+                {v === "v1" ? "v1 · Polling" : "v2 · SSE"}
+              </button>
+            ))}
+          </div>
+
           <label className="mt-4 flex items-center gap-2 text-sm text-gray-200 cursor-pointer select-none">
             <input
               type="checkbox"
@@ -524,9 +592,11 @@ export default function Home() {
           <button
             disabled={!beforeImg || loading}
             onClick={runRestore}
-            className="w-full px-4 py-2 mt-4 rounded-md bg-[var(--accent)] text-white disabled:bg-gray-600"
+            className={`w-full px-4 py-2 mt-4 rounded-md text-white transition-colors ${
+              statusButton ? statusButton.style : "bg-[var(--accent)] disabled:bg-gray-600"
+            }`}
           >
-            {loading ? (jobStatus && STATUS_TEXT[jobStatus]) || "복원 진행 중..." : "복원 실행"}
+            {statusButton ? statusButton.label : loading ? "업로드 중..." : "복원 실행"}
           </button>
 
           {afterImg && (

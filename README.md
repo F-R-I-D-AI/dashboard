@@ -19,7 +19,6 @@
 개발자용 환경 변수 설정:
 
 ```
-NEXT_PUBLIC_API_URL_V1=/api/v1   # v2 백엔드를 쓰려면 /api/v2
 FACE_URL=http://localhost:3000/api/mock/detect_faces   # 실제 탐지: ml/start.sh가 출력한 FACE_URL
 ```
 
